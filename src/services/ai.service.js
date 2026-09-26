@@ -1,6 +1,7 @@
 const OpenAI = require("openai");
 const fs = require("fs");
 const path = require("path");
+const { IFMS_TOOLS, executeIfmsTool } = require("./ifms.tools");
 
 const FALLBACK_MESSAGES = {
   id: "Maaf, informasi tersebut belum tersedia di mubfilters.com. Silakan hubungi info@mubfilters.com atau +62341-3906005.",
@@ -303,6 +304,19 @@ function selectRelevantKnowledge(chunks, userPrompt, historyMessages = [], maxCh
   };
 }
 
+function extractFunctionCalls(response) {
+  return (response.output || []).filter((item) => item.type === "function_call");
+}
+
+function buildConversationInput(historyMessages, userPrompt) {
+  const input = historyMessages.slice(-10).map((message) => ({
+    role: message.role === "assistant" ? "assistant" : "user",
+    content: message.content,
+  }));
+  input.push({ role: "user", content: userPrompt });
+  return input;
+}
+
 async function generateAssistantReply(historyMessages, userPrompt, preferredLanguage = "id") {
   if (!process.env.OPENAI_API_KEY) {
     throw new Error("OPENAI_API_KEY is not configured");
@@ -310,54 +324,83 @@ async function generateAssistantReply(historyMessages, userPrompt, preferredLang
 
   const replyLanguage = resolveReplyLanguage(userPrompt, preferredLanguage);
   const fallbackMessage = getFallbackMessage(replyLanguage);
-
-  const client = new OpenAI({
-    apiKey: process.env.OPENAI_API_KEY,
-  });
-
-  const contextLines = historyMessages
-    .slice(-10)
-    .map((message) => `${message.role}: ${message.content}`)
-    .join("\n");
-
-  const { chunks } = loadKnowledgeBase();
-  const relevantKnowledge = selectRelevantKnowledge(chunks, userPrompt, historyMessages);
-  if (!relevantKnowledge.hasOverlap) {
-    return fallbackMessage;
-  }
-
   const languageInstruction =
     replyLanguage === "en"
       ? "Reply in English."
       : "Reply in Bahasa Indonesia.";
 
-  const knowledgeContext = relevantKnowledge.chunks.join("\n\n");
-  const input = [
-    "You are MUB Filters website assistant.",
+  const { chunks } = loadKnowledgeBase();
+  const relevantKnowledge = selectRelevantKnowledge(chunks, userPrompt, historyMessages);
+  const knowledgeContext = relevantKnowledge.hasOverlap
+    ? relevantKnowledge.chunks.join("\n\n")
+    : "None.";
+
+  const instructions = [
+    "You are the MUB Filters assistant.",
+    "First understand the user question and conversation history.",
+    "Then choose the best tool if live employee or payroll data is needed.",
+    "Node.js will execute the tool as an HTTP call. You never invent URLs.",
     "Rules:",
-    "1) Only use facts from KNOWLEDGE_CONTEXT.",
-    "2) If the answer is not clearly in KNOWLEDGE_CONTEXT, return EXACTLY this sentence:",
+    "1) For staff counts, names, phones, emails, departments, and jabatan, call get_employee_summary or search_employees.",
+    "2) Find people by name with search_employees.search. Do not look up numeric employee ids.",
+    "3) For payroll spend, gaji totals, pengeluaran, net/gross, and pay periods, call get_payroll_summary or get_payroll_runs.",
+    "4) Follow-ups such as 'berapa pengeluaran untuk itu semua' after payroll should call get_payroll_summary.",
+    "5) For website facts (factory address, products, company phone, delivery policy), do not call tools. Use KNOWLEDGE_CONTEXT.",
+    "6) If neither a tool result nor KNOWLEDGE_CONTEXT contains the answer, return EXACTLY this sentence:",
     `"${fallbackMessage}"`,
-    "3) Do not add external facts, assumptions, or made-up details.",
-    "4) Keep answers concise and practical.",
-    `5) ${languageInstruction}`,
-    "6) For follow-up questions like location/contact/product, use conversation history plus KNOWLEDGE_CONTEXT.",
-    "7) Translate knowledge facts naturally into the reply language when needed.",
+    "7) Do not invent NIK, bank details, home address, or salary numbers that are not in a tool result.",
+    "8) Keep answers concise and practical.",
+    `9) ${languageInstruction}`,
     "",
     "KNOWLEDGE_CONTEXT:",
     knowledgeContext,
-    "",
-    contextLines ? `Conversation history:\n${contextLines}` : "No previous history.",
-    `User: ${userPrompt}`,
-    "Assistant:",
-  ].join("\n\n");
+  ].join("\n");
 
-  const response = await client.responses.create({
-    model: process.env.OPENAI_MODEL || "gpt-4.1-mini",
-    input,
+  const client = new OpenAI({
+    apiKey: process.env.OPENAI_API_KEY,
   });
 
-  return response.output_text || "I could not generate a response.";
+  const model = process.env.OPENAI_MODEL || "gpt-4.1-mini";
+  let response = await client.responses.create({
+    model,
+    instructions,
+    input: buildConversationInput(historyMessages, userPrompt),
+    tools: IFMS_TOOLS,
+  });
+
+  const maxToolRounds = 3;
+  for (let round = 0; round < maxToolRounds; round += 1) {
+    const toolCalls = extractFunctionCalls(response);
+    if (toolCalls.length === 0) break;
+
+    const toolOutputs = [];
+    for (const toolCall of toolCalls) {
+      try {
+        const result = await executeIfmsTool(toolCall.name, toolCall.arguments);
+        toolOutputs.push({
+          type: "function_call_output",
+          call_id: toolCall.call_id,
+          output: JSON.stringify(result),
+        });
+      } catch (error) {
+        console.error(`IFMS tool ${toolCall.name} failed:`, error.message || error);
+        toolOutputs.push({
+          type: "function_call_output",
+          call_id: toolCall.call_id,
+          output: JSON.stringify({ error: error.message || "Tool call failed" }),
+        });
+      }
+    }
+
+    response = await client.responses.create({
+      model,
+      previous_response_id: response.id,
+      input: toolOutputs,
+      tools: IFMS_TOOLS,
+    });
+  }
+
+  return response.output_text || fallbackMessage;
 }
 
 module.exports = { generateAssistantReply };

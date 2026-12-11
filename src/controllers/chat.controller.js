@@ -26,7 +26,8 @@ async function sendMessage(req, res) {
     const assistantReply = await generateAssistantReply(
       previousMessages,
       message.trim(),
-      preferredLanguage
+      preferredLanguage,
+      req.userId
     );
 
     const savedUserMessage = await ChatMessage.create({

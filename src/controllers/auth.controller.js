@@ -62,7 +62,27 @@ async function login(req, res) {
   }
 }
 
+async function listUsers(req, res) {
+  try {
+    const users = await User.find({})
+      .select("_id username")
+      .sort({ username: 1 })
+      .lean();
+
+    return res.json({
+      users: users.map((user) => ({
+        id: String(user._id),
+        username: user.username,
+      })),
+      currentUserId: String(req.userId),
+    });
+  } catch (error) {
+    return res.status(500).json({ error: error.message || "Failed to load users" });
+  }
+}
+
 module.exports = {
   register,
   login,
+  listUsers,
 };

@@ -2,6 +2,9 @@ const OpenAI = require("openai");
 const fs = require("fs");
 const path = require("path");
 const { IFMS_TOOLS, executeIfmsTool } = require("./ifms.tools");
+const { EXPENSE_TOOLS, executeExpenseTool } = require("./expense.tools");
+const IFMS_TOOL_NAMES = new Set(IFMS_TOOLS.map((tool) => tool.name));
+const EXPENSE_TOOL_NAMES = new Set(EXPENSE_TOOLS.map((tool) => tool.name));
 
 const FALLBACK_MESSAGES = {
   id: "Maaf, informasi tersebut belum tersedia di mubfilters.com. Silakan hubungi info@mubfilters.com atau +62341-3906005.",
@@ -27,6 +30,15 @@ function resolveReplyLanguage(userPrompt, preferredLanguage = "id") {
 
 function getFallbackMessage(language) {
   return FALLBACK_MESSAGES[language === "en" ? "en" : "id"];
+}
+
+function getJakartaDateString() {
+  return new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Asia/Jakarta",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).format(new Date());
 }
 
 const STOPWORDS = new Set([
@@ -317,7 +329,24 @@ function buildConversationInput(historyMessages, userPrompt) {
   return input;
 }
 
-async function generateAssistantReply(historyMessages, userPrompt, preferredLanguage = "id") {
+async function executeToolByName(name, rawArgs, userId) {
+  if (IFMS_TOOL_NAMES.has(name)) {
+    return executeIfmsTool(name, rawArgs);
+  }
+
+  if (EXPENSE_TOOL_NAMES.has(name)) {
+    return executeExpenseTool(name, rawArgs, userId);
+  }
+
+  return { error: `Unknown tool: ${name}` };
+}
+
+async function generateAssistantReply(
+  historyMessages,
+  userPrompt,
+  preferredLanguage = "id",
+  userId
+) {
   if (!process.env.OPENAI_API_KEY) {
     throw new Error("OPENAI_API_KEY is not configured");
   }
@@ -328,6 +357,7 @@ async function generateAssistantReply(historyMessages, userPrompt, preferredLang
     replyLanguage === "en"
       ? "Reply in English."
       : "Reply in Bahasa Indonesia.";
+  const todayInJakarta = getJakartaDateString();
 
   const { chunks } = loadKnowledgeBase();
   const relevantKnowledge = selectRelevantKnowledge(chunks, userPrompt, historyMessages);
@@ -338,19 +368,25 @@ async function generateAssistantReply(historyMessages, userPrompt, preferredLang
   const instructions = [
     "You are the MUB Filters assistant.",
     "First understand the user question and conversation history.",
-    "Then choose the best tool if live employee or payroll data is needed.",
+    "Then choose the best tool when live data is needed.",
     "Node.js will execute the tool as an HTTP call. You never invent URLs.",
+    `Today in Asia/Jakarta is ${todayInJakarta}.`,
     "Rules:",
     "1) For staff counts, names, phones, emails, departments, and jabatan, call get_employee_summary or search_employees.",
     "2) Find people by name with search_employees.search. Do not look up numeric employee ids.",
-    "3) For payroll spend, gaji totals, pengeluaran, net/gross, and pay periods, call get_payroll_summary or get_payroll_runs.",
-    "4) Follow-ups such as 'berapa pengeluaran untuk itu semua' after payroll should call get_payroll_summary.",
-    "5) For website facts (factory address, products, company phone, delivery policy), do not call tools. Use KNOWLEDGE_CONTEXT.",
-    "6) If neither a tool result nor KNOWLEDGE_CONTEXT contains the answer, return EXACTLY this sentence:",
+    "3) For payroll spend, gaji totals, net/gross, and pay periods, call get_payroll_summary or get_payroll_runs.",
+    "4) For personal expense questions (expense transaksi, pengeluaran saya, total pengeluaran pribadi, selama ini, yesterday/kemarin, exact date), ALWAYS call get_expenses first.",
+    "5) For all-time totals like 'selama ini' or 'total semua', call get_expenses with no date filters.",
+    "6) If user asks another person's expenses (e.g. 'pengeluaran kaka' or 'expenses for Vaughan'), call get_expenses with target_username set to that username.",
+    "7) Interpret relative dates using Asia/Jakarta. For yesterday/kemarin use today minus one day.",
+    "8) For follow-ups such as 'berapa pengeluaran untuk itu semua' after payroll, call get_payroll_summary.",
+    "9) For website facts (factory address, products, company phone, delivery policy), do not call tools. Use KNOWLEDGE_CONTEXT.",
+    "10) If a personal expense tool result is empty, answer that there is no expense data yet. Do not ask for date range.",
+    "11) If neither a tool result nor KNOWLEDGE_CONTEXT contains the answer, return EXACTLY this sentence:",
     `"${fallbackMessage}"`,
-    "7) Do not invent NIK, bank details, home address, or salary numbers that are not in a tool result.",
-    "8) Keep answers concise and practical.",
-    `9) ${languageInstruction}`,
+    "12) Do not invent NIK, bank details, home address, or salary numbers that are not in a tool result.",
+    "13) Keep answers concise and practical.",
+    `14) ${languageInstruction}`,
     "",
     "KNOWLEDGE_CONTEXT:",
     knowledgeContext,
@@ -361,11 +397,12 @@ async function generateAssistantReply(historyMessages, userPrompt, preferredLang
   });
 
   const model = process.env.OPENAI_MODEL || "gpt-4.1-mini";
+  const tools = [...IFMS_TOOLS, ...EXPENSE_TOOLS];
   let response = await client.responses.create({
     model,
     instructions,
     input: buildConversationInput(historyMessages, userPrompt),
-    tools: IFMS_TOOLS,
+    tools,
   });
 
   const maxToolRounds = 3;
@@ -376,14 +413,14 @@ async function generateAssistantReply(historyMessages, userPrompt, preferredLang
     const toolOutputs = [];
     for (const toolCall of toolCalls) {
       try {
-        const result = await executeIfmsTool(toolCall.name, toolCall.arguments);
+        const result = await executeToolByName(toolCall.name, toolCall.arguments, userId);
         toolOutputs.push({
           type: "function_call_output",
           call_id: toolCall.call_id,
           output: JSON.stringify(result),
         });
       } catch (error) {
-        console.error(`IFMS tool ${toolCall.name} failed:`, error.message || error);
+        console.error(`Tool ${toolCall.name} failed:`, error.message || error);
         toolOutputs.push({
           type: "function_call_output",
           call_id: toolCall.call_id,
@@ -396,7 +433,7 @@ async function generateAssistantReply(historyMessages, userPrompt, preferredLang
       model,
       previous_response_id: response.id,
       input: toolOutputs,
-      tools: IFMS_TOOLS,
+      tools,
     });
   }
 
